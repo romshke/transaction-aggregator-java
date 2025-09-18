@@ -1,49 +1,26 @@
 package aggregator;
 
-import org.springframework.core.ParameterizedTypeReference;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.HttpStatus;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestTemplate;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 @RestController
 public class TransactionController {
-    private List<Transaction> fetchWithRetries(RestTemplate restTemplate, String url) {
-        for (int attempt = 1; attempt <= 5; attempt++) {
-            try {
-                ResponseEntity<List<Transaction>> response = restTemplate.exchange(
-                        url,
-                        HttpMethod.GET,
-                        null,
-                        new ParameterizedTypeReference<>() {}
-                );
+    private final AsyncTransactionFetcher asyncTransactionFetcher;
 
-                if (response.getStatusCode() == HttpStatus.OK) {
-                    return response.getBody();
-                }
-
-            } catch (HttpServerErrorException e) {
-                int statusCode = e.getStatusCode().value();
-                if (statusCode != 503 && statusCode != 529) {
-                    throw e; // другие ошибки — пробрасываем
-                }
-                // иначе — просто повторяем
-            } catch (Exception e) {
-                // можно логировать или игнорировать, если это не HttpServerErrorException
-            }
-        }
-
-        return new ArrayList<>(); // если все попытки неудачны
+    public TransactionController(AsyncTransactionFetcher asyncTransactionFetch) {
+        this.asyncTransactionFetcher = asyncTransactionFetch;
     }
 
-    private List<Transaction> fetchAllTransactions(RestTemplate restTemplate, String account) {
+    List<Transaction> fetchAllTransactions(RestTemplate restTemplate, String account) {
         List<Transaction> transactions = new ArrayList<>();
 
         String[] urls = {
@@ -51,13 +28,23 @@ public class TransactionController {
                 "http://localhost:8889/transactions?account=" + account
         };
 
-        for (String url : urls) {
-            transactions.addAll(fetchWithRetries(restTemplate, url));
-        }
+        CompletableFuture<List<Transaction>> firstTransactionsFuture =
+                asyncTransactionFetcher.fetchFirstTransactions(restTemplate, urls[0]);
+        CompletableFuture<List<Transaction>> secondTransactionsFuture =
+                asyncTransactionFetcher.fetchSecondTransactions(restTemplate, urls[1]);
+
+        try {
+            List<Transaction> firstTransactions = firstTransactionsFuture.get();
+            transactions.addAll(firstTransactions);
+
+            List<Transaction> secondTransactions = secondTransactionsFuture.get();
+            transactions.addAll(secondTransactions);
+        } catch (InterruptedException | ExecutionException ignored) {}
 
         return transactions;
     }
 
+    @Cacheable(cacheNames = "transactions", key = "#account")
     @GetMapping("/aggregate")
     public ResponseEntity<List<Transaction>> getAggregate(@RequestParam String account) {
         RestTemplate restTemplate = new RestTemplate();
